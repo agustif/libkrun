@@ -10,6 +10,11 @@ use super::descriptor_utils::Error as DescriptorError;
 pub use self::defs::uapi::VIRTIO_ID_GPU as TYPE_GPU;
 pub use self::device::Gpu;
 
+/// Private libkrun flag used by SmolVM's native display path. It requests the
+/// deterministic software 2D backend instead of advertising an unusable 3D
+/// renderer to the guest. The bit is stripped before any virglrenderer call.
+pub(crate) const SMOLVM_GPU_2D_DISPLAY: u32 = 1 << 31;
+
 mod defs {
     pub const GPU_DEV_ID: &str = "virtio_gpu";
     pub const NUM_QUEUES: usize = 2;

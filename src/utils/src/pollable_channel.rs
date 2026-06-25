@@ -34,18 +34,22 @@ pub struct PollableChannelSender<T: Send> {
 impl<T: Send> PollableChannelSender<T> {
     pub fn send(&self, msg: T) -> io::Result<()> {
         let mut data_lock = self.inner.queue.lock().unwrap();
+        let should_notify = data_lock.is_empty();
         data_lock.push_back(msg);
-        self.inner.eventfd.write(1)?;
+        if should_notify {
+            self.inner.eventfd.write(1)?;
+        }
         Ok(())
     }
 
     pub fn send_many<I: IntoIterator<Item = T>>(&self, msg_iterator: I) -> io::Result<()> {
         let msg_iterator = msg_iterator.into_iter();
         let mut data_lock = self.inner.queue.lock().unwrap();
-        let old_len = data_lock.len();
+        let should_notify = data_lock.is_empty();
         data_lock.extend(msg_iterator);
-        let num_added_items = data_lock.len() - old_len;
-        self.inner.eventfd.write(num_added_items as u64)?;
+        if should_notify && !data_lock.is_empty() {
+            self.inner.eventfd.write(1)?;
+        }
         Ok(())
     }
 }
@@ -58,13 +62,15 @@ pub struct PollableChannelReciever<T: Send> {
 impl<T: Send> PollableChannelReciever<T> {
     pub fn try_recv(&self) -> io::Result<Option<T>> {
         let mut data_lock = self.inner.queue.lock().unwrap();
-        match self.inner.eventfd.read() {
-            Ok(_) => (),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => (),
-            Err(e) => return Err(e),
+        let message = data_lock.pop_front();
+        if data_lock.is_empty() {
+            match self.inner.eventfd.read() {
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                Err(e) => return Err(e),
+            }
         }
-
-        Ok(data_lock.pop_front())
+        Ok(message)
     }
 
     pub fn len(&self) -> usize {
@@ -87,5 +93,21 @@ impl<T: Send> AsFd for PollableChannelReciever<T> {
         // SAFETY: The lifetime of the fd is the same as the lifetime of self.inner.eventfd which
         //         is the same as the lifetime of self.
         unsafe { BorrowedFd::borrow_raw(self.inner.eventfd.as_raw_fd()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_many_remains_readable_until_every_item_is_drained() {
+        let (sender, receiver) = pollable_channel().unwrap();
+        sender.send_many([1, 2, 3]).unwrap();
+
+        assert_eq!(receiver.try_recv().unwrap(), Some(1));
+        assert_eq!(receiver.try_recv().unwrap(), Some(2));
+        assert_eq!(receiver.try_recv().unwrap(), Some(3));
+        assert_eq!(receiver.try_recv().unwrap(), None);
     }
 }

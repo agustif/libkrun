@@ -38,7 +38,7 @@ impl EventFd {
     pub fn new(flag: i32) -> result::Result<EventFd, io::Error> {
         let (read_fd, write_fd) = pipe()?;
 
-        if flag == EFD_NONBLOCK {
+        if flag & EFD_NONBLOCK != 0 {
             set_nonblock(&read_fd)?;
             set_nonblock(&write_fd)?;
         }
@@ -103,6 +103,16 @@ mod tests {
             Err(ref inner) if inner.kind() == io::ErrorKind::WouldBlock => (),
             _ => panic!("Unexpected"),
         }
+    }
+
+    #[test]
+    fn test_nonblock_combined_with_semaphore() {
+        let evt = EventFd::new(EFD_NONBLOCK | EFD_SEMAPHORE).unwrap();
+        let result = evt.read();
+        assert!(matches!(
+            result,
+            Err(ref error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
     }
     #[test]
     fn test_clone() {

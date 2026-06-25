@@ -19,9 +19,10 @@ use krun_display::DisplayBackend;
 use utils::worker_message::WorkerMessage;
 
 // Supported features.
-pub(crate) const AVAIL_FEATURES: u64 = (1u64 << uapi::VIRTIO_F_VERSION_1)
+const BASE_FEATURES: u64 = (1u64 << uapi::VIRTIO_F_VERSION_1)
+    | (1u64 << uapi::VIRTIO_GPU_F_EDID);
+pub(crate) const AVAIL_FEATURES: u64 = BASE_FEATURES
     | (1u64 << uapi::VIRTIO_GPU_F_VIRGL)
-    | (1u64 << uapi::VIRTIO_GPU_F_EDID)
     | (1u64 << uapi::VIRTIO_GPU_F_RESOURCE_UUID)
     | (1u64 << uapi::VIRTIO_GPU_F_RESOURCE_BLOB)
     | (1u64 << uapi::VIRTIO_GPU_F_CONTEXT_INIT);
@@ -41,6 +42,7 @@ pub struct Gpu {
     export_table: Option<ExportTable>,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
+    num_capsets: u32,
 }
 
 impl Gpu {
@@ -50,8 +52,13 @@ impl Gpu {
         display_backend: DisplayBackend<'static>,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
     ) -> super::Result<Gpu> {
+        let software_display = virgl_flags & super::SMOLVM_GPU_2D_DISPLAY != 0;
         Ok(Gpu {
-            avail_features: AVAIL_FEATURES,
+            avail_features: if software_display {
+                BASE_FEATURES
+            } else {
+                AVAIL_FEATURES
+            },
             acked_features: 0,
             device_state: DeviceState::Inactive,
             shm_region: None,
@@ -61,6 +68,7 @@ impl Gpu {
             export_table: None,
             displays,
             display_backend,
+            num_capsets: if software_display { 0 } else { 5 },
         })
     }
 
@@ -163,7 +171,7 @@ impl VirtioDevice for Gpu {
             events_read: 0,
             events_clear: 0,
             num_scanouts: self.displays.len() as u32,
-            num_capsets: 5,
+            num_capsets: self.num_capsets,
         };
 
         let config_slice = config.as_slice();

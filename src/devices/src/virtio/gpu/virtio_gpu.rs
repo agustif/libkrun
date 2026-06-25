@@ -146,6 +146,8 @@ impl VirtioGpuResource {
 
 pub struct VirtioGpuScanout {
     resource_id: u32,
+    width: u32,
+    height: u32,
 }
 
 pub struct VirtioGpu {
@@ -372,6 +374,21 @@ impl VirtioGpu {
         virgl_flags: u32,
         export_table: Option<ExportTable>,
     ) -> Option<Rutabaga> {
+        if virgl_flags & super::SMOLVM_GPU_2D_DISPLAY != 0 {
+            let builder = RutabagaBuilder::new(
+                rutabaga_gfx::RutabagaComponentType::Rutabaga2D,
+                0,
+                0,
+            );
+            let fence = Self::create_fence_handler(
+                mem,
+                queue_ctl,
+                fence_state,
+                interrupt,
+            );
+            return builder.build(fence, None).ok();
+        }
+
         let xdg_runtime_dir = match env::var("XDG_RUNTIME_DIR") {
             Ok(dir) => dir,
             Err(_) => "/run/user/1000".to_string(),
@@ -415,7 +432,7 @@ impl VirtioGpu {
 
         let builder = RutabagaBuilder::new(
             rutabaga_gfx::RutabagaComponentType::VirglRenderer,
-            virgl_flags,
+            virgl_flags & !super::SMOLVM_GPU_2D_DISPLAY,
             0,
         )
         .set_rutabaga_channels(rutabaga_channels_opt);
@@ -723,6 +740,9 @@ impl VirtioGpu {
             .resources
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
+        if width > resource.width || height > resource.height {
+            return Err(ErrInvalidParameter);
+        }
         resource.scanouts.enable(scanout_id);
 
         let Some(format) = resource.format else {
@@ -744,32 +764,35 @@ impl VirtioGpu {
             format,
         )?;
 
-        *scanout = Some(VirtioGpuScanout { resource_id });
+        *scanout = Some(VirtioGpuScanout {
+            resource_id,
+            width,
+            height,
+        });
         Ok(OkNoData)
     }
 
     fn read_2d_resource(
         rutabaga: &mut Rutabaga,
         resource: VirtioGpuResource,
+        width: u32,
+        height: u32,
         output: &mut [u8],
     ) -> VirtioGpuResult {
         let transfer = Transfer3D {
             x: 0,
             y: 0,
             z: 0,
-            w: resource.width,
-            h: resource.height,
+            w: width,
+            h: height,
             d: 1,
             level: 0,
-            stride: resource.width * ResourceFormat::BYTES_PER_PIXEL as u32,
+            stride: width * ResourceFormat::BYTES_PER_PIXEL as u32,
             layer_stride: 0,
             offset: 0,
         };
 
-        rutabaga
-            .transfer_read(0, resource.id, transfer, Some(IoSliceMut::new(output)))
-            .map_err(|e| format!("{e}"))
-            .unwrap();
+        rutabaga.transfer_read(0, resource.id, transfer, Some(IoSliceMut::new(output)))?;
 
         Ok(OkNoData)
     }
@@ -786,8 +809,14 @@ impl VirtioGpu {
             .ok_or(ErrInvalidResourceId)?;
 
         for scanout_id in resource.scanouts.iter_enabled() {
+            let scanout = self.scanouts[scanout_id as usize]
+                .as_ref()
+                .ok_or(ErrInvalidScanoutId)?;
+            let (width, height) = (scanout.width, scanout.height);
             let (frame_id, buffer) = self.display_backend.alloc_frame(scanout_id)?;
-            if let Err(e) = Self::read_2d_resource(&mut self.rutabaga, resource, buffer) {
+            if let Err(e) =
+                Self::read_2d_resource(&mut self.rutabaga, resource, width, height, buffer)
+            {
                 log::error!("Failed to read resource {resource_id} for scanout {scanout_id}: {e}");
                 return Err(ErrUnspec);
             }
