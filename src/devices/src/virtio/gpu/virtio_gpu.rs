@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::IoSliceMut;
+use std::slice;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -69,6 +70,169 @@ fn sglist_to_rutabaga_iovecs(
     Ok(rutabaga_iovecs)
 }
 
+/// Copy a linear 4bpp guest backing image into a packed scanout buffer.
+///
+/// VirglRenderer with `VIRGLRENDERER_NO_VIRGL` (macOS Venus) does not implement
+/// `transfer_read` for 2D dumb/shadow buffers. Weston pixman still attaches
+/// those buffers as guest iovecs, so scanout can blit them directly.
+fn copy_linear_iovecs_to_packed(
+    iovecs: &[RutabagaIovec],
+    resource_width: u32,
+    resource_height: u32,
+    dest_width: u32,
+    dest_height: u32,
+    dest: &mut [u8],
+    src_stride: u32,
+    src_offset: u32,
+) -> bool {
+    let bpp = ResourceFormat::BYTES_PER_PIXEL;
+    let width = dest_width as usize;
+    let height = dest_height as usize;
+    let resource_w = resource_width as usize;
+    let resource_h = resource_height as usize;
+    if width == 0 || height == 0 || width > resource_w || height > resource_h {
+        return false;
+    }
+    let packed_stride = width.checked_mul(bpp).unwrap_or(0);
+    let needed = packed_stride.checked_mul(height).unwrap_or(0);
+    if packed_stride == 0 || dest.len() < needed {
+        return false;
+    }
+
+    let total: usize = iovecs.iter().map(|iov| iov.len).sum();
+    if total == 0 || iovecs.iter().any(|iov| iov.base.is_null()) {
+        return false;
+    }
+    let min_stride = resource_w.saturating_mul(bpp);
+    let inferred = if resource_h > 0 && total / resource_h >= min_stride {
+        total / resource_h
+    } else {
+        min_stride
+    };
+    let src_stride = if src_stride == 0 {
+        inferred
+    } else {
+        src_stride as usize
+    };
+    let src_offset = src_offset as usize;
+
+    let mut src = Vec::with_capacity(total);
+    for iov in iovecs {
+        // SAFETY: iovecs are guest RAM mappings that remain valid for the VM lifetime.
+        let bytes = unsafe { slice::from_raw_parts(iov.base as *const u8, iov.len) };
+        src.extend_from_slice(bytes);
+    }
+    if src_offset >= src.len() {
+        return false;
+    }
+    let src = &src[src_offset..];
+
+    for y in 0..height {
+        let src_off = y
+            .checked_mul(src_stride)
+            .and_then(|off| off.checked_add(packed_stride));
+        let dst_off = y.checked_mul(packed_stride);
+        let Some(src_end) = src_off else {
+            return false;
+        };
+        let Some(dst_off) = dst_off else {
+            return false;
+        };
+        let src_start = src_end - packed_stride;
+        if src_end > src.len() || dst_off + packed_stride > dest.len() {
+            return false;
+        }
+        dest[dst_off..dst_off + packed_stride].copy_from_slice(&src[src_start..src_end]);
+    }
+    true
+}
+
+/// DRM fourcc packed 32-bit formats. Linux virtio-gpu SET_SCANOUT_BLOB may
+/// send these instead of VIRTIO_GPU_FORMAT_* values.
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241; // 'AB24'
+const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258; // 'XB24'
+const DRM_FORMAT_RGBA8888: u32 = 0x3432_4152; // 'RA24'
+const DRM_FORMAT_RGBX8888: u32 = 0x3432_5852; // 'RX24'
+const DRM_FORMAT_BGRA8888: u32 = 0x3432_4142; // 'BA24'
+const DRM_FORMAT_BGRX8888: u32 = 0x3432_5842; // 'BX24'
+
+fn gpu_debug_enabled() -> bool {
+    env::var_os("SMOLVM_GPU_DEBUG").is_some()
+}
+
+fn scanout_format(format: u32) -> Option<ResourceFormat> {
+    ResourceFormat::try_from(format).ok().or(match format {
+        DRM_FORMAT_ARGB8888 => Some(ResourceFormat::ARGB),
+        DRM_FORMAT_XRGB8888 => Some(ResourceFormat::XRGB),
+        DRM_FORMAT_ABGR8888 => Some(ResourceFormat::ABGR),
+        DRM_FORMAT_XBGR8888 => Some(ResourceFormat::XBGR),
+        DRM_FORMAT_RGBA8888 => Some(ResourceFormat::RGBA),
+        DRM_FORMAT_RGBX8888 => Some(ResourceFormat::RGBX),
+        DRM_FORMAT_BGRA8888 => Some(ResourceFormat::BGRA),
+        DRM_FORMAT_BGRX8888 => Some(ResourceFormat::BGRX),
+        _ => None,
+    })
+}
+
+fn resolve_scanout_size(
+    requested_w: u32,
+    requested_h: u32,
+    resource_w: u32,
+    resource_h: u32,
+    display_w: u32,
+    display_h: u32,
+) -> Option<(u32, u32)> {
+    let mut width = if requested_w == 0 {
+        resource_w
+    } else {
+        requested_w
+    };
+    let mut height = if requested_h == 0 {
+        resource_h
+    } else {
+        requested_h
+    };
+    if width == 0 || height == 0 || display_w == 0 || display_h == 0 {
+        return None;
+    }
+    if resource_w != 0 {
+        width = width.min(resource_w);
+    }
+    if resource_h != 0 {
+        height = height.min(resource_h);
+    }
+    width = width.min(display_w);
+    height = height.min(display_h);
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some((width, height))
+    }
+}
+
+fn infer_size_from_backing(
+    iovecs: &[RutabagaIovec],
+    stride: u32,
+    offset: u32,
+) -> Option<(u32, u32)> {
+    let total: usize = iovecs.iter().map(|iov| iov.len).sum();
+    let usable = total.saturating_sub(offset as usize);
+    if usable < ResourceFormat::BYTES_PER_PIXEL {
+        return None;
+    }
+    if stride >= ResourceFormat::BYTES_PER_PIXEL as u32 {
+        let stride = stride as usize;
+        let height = usable / stride;
+        let width = stride / ResourceFormat::BYTES_PER_PIXEL;
+        if width > 0 && height > 0 {
+            return Some((width as u32, height as u32));
+        }
+    }
+    None
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub enum VirtioGpuRing {
     Global,
@@ -97,7 +261,7 @@ impl AssociatedScanouts {
     }
 
     fn disable(&mut self, scanout_id: u32) {
-        self.0 ^= 1 << scanout_id;
+        self.0 &= !(1 << scanout_id);
     }
 
     const fn has_any_enabled(self) -> bool {
@@ -119,6 +283,10 @@ struct VirtioGpuResource {
     size: u64, // only for blob resources
     shmem_offset: Option<u64>,
     rutabaga_external_mapping: bool,
+    /// Bytes per row for blob/dumb scanout. Zero means infer from backing size.
+    stride: u32,
+    /// Byte offset into guest backing for the first scanout row.
+    offset: u32,
 }
 
 impl VirtioGpuResource {
@@ -140,6 +308,8 @@ impl VirtioGpuResource {
             format,
             shmem_offset: None,
             rutabaga_external_mapping: false,
+            stride: 0,
+            offset: 0,
         }
     }
 }
@@ -159,6 +329,9 @@ pub struct VirtioGpu {
     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackendInstance,
+    /// Guest backing attached to 2D resources, used to blit scanout when virgl
+    /// `transfer_read` cannot export dumb buffers.
+    backing: BTreeMap<u32, Vec<RutabagaIovec>>,
 }
 
 impl VirtioGpu {
@@ -579,6 +752,7 @@ impl VirtioGpu {
             scanouts: Default::default(),
             displays,
             display_backend,
+            backing: Default::default(),
             #[cfg(target_os = "macos")]
             map_sender,
         }
@@ -657,10 +831,7 @@ impl VirtioGpu {
         resource_id: u32,
         resource_create_3d: ResourceCreate3D,
     ) -> VirtioGpuResult {
-        self.rutabaga
-            .resource_create_3d(resource_id, resource_create_3d)?;
-
-        let format = ResourceFormat::try_from(resource_create_3d.format).ok();
+        let format = scanout_format(resource_create_3d.format);
         if format.is_none() {
             debug!(
                 "Unknown format {} for resource {}",
@@ -676,9 +847,24 @@ impl VirtioGpu {
             0,
         );
 
-        // Rely on rutabaga to check for duplicate resource ids.
-        self.resources.insert(resource_id, resource);
-        Ok(self.result_from_query(resource_id))
+        match self
+            .rutabaga
+            .resource_create_3d(resource_id, resource_create_3d)
+        {
+            Ok(()) => {
+                self.resources.insert(resource_id, resource);
+                Ok(self.result_from_query(resource_id))
+            }
+            Err(e) => {
+                warn!(
+                    "rutabaga resource_create_3d({resource_id}) failed: {e:?}; \
+                     keeping guest-backed scanout resource {}x{}",
+                    resource_create_3d.width, resource_create_3d.height
+                );
+                self.resources.insert(resource_id, resource);
+                Ok(OkNoData)
+            }
+        }
     }
 
     /// Releases guest kernel reference on the resource.
@@ -700,8 +886,75 @@ impl VirtioGpu {
             self.rutabaga.unmap(resource_id)?;
         }
 
+        self.backing.remove(&resource_id);
         self.rutabaga.unref_resource(resource_id)?;
         Ok(OkNoData)
+    }
+
+    /// Attach a blob resource to a scanout. Blob resources are created without
+    /// width/height/format; the SET_SCANOUT_BLOB command supplies them.
+    pub fn set_scanout_blob(
+        &mut self,
+        scanout_id: u32,
+        resource_id: u32,
+        rect_width: u32,
+        rect_height: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        strides: [u32; 4],
+        offsets: [u32; 4],
+    ) -> VirtioGpuResult {
+        let inferred = self.backing.get(&resource_id).and_then(|iovecs| {
+            infer_size_from_backing(iovecs, strides[0], offsets[0])
+        });
+        let parsed_format = scanout_format(format).unwrap_or_else(|| {
+            warn!(
+                "scanout blob format {format:#x} unknown; defaulting to BGRA for resource {resource_id}"
+            );
+            ResourceFormat::BGRA
+        });
+
+        let resource = self
+            .resources
+            .get_mut(&resource_id)
+            .ok_or(ErrInvalidResourceId)?;
+        if width != 0 {
+            resource.width = width;
+        }
+        if height != 0 {
+            resource.height = height;
+        }
+        if let Some((inferred_w, inferred_h)) = inferred {
+            if resource.width == 0 {
+                resource.width = inferred_w;
+            }
+            if resource.height == 0 {
+                resource.height = inferred_h;
+            }
+        }
+        resource.format = Some(parsed_format);
+        resource.stride = strides[0];
+        resource.offset = offsets[0];
+
+        let rect_width = if rect_width == 0 {
+            resource.width
+        } else {
+            rect_width
+        };
+        let rect_height = if rect_height == 0 {
+            resource.height
+        } else {
+            rect_height
+        };
+        if gpu_debug_enabled() {
+            info!(
+                "SET_SCANOUT_BLOB scanout={scanout_id} resource={resource_id} \
+                 {}x{} stride={} format={format:#x} rect={rect_width}x{rect_height}",
+                resource.width, resource.height, resource.stride
+            );
+        }
+        self.set_scanout(scanout_id, resource_id, rect_width, rect_height)
     }
 
     pub fn set_scanout(
@@ -711,64 +964,115 @@ impl VirtioGpu {
         width: u32,
         height: u32,
     ) -> VirtioGpuResult {
-        let scanout = self
-            .scanouts
-            .get_mut(scanout_id as usize)
-            .ok_or(ErrInvalidScanoutId)?;
+        if (scanout_id as usize) >= self.scanouts.len() {
+            return Err(ErrInvalidScanoutId);
+        }
 
-        // If a resource is already associated with this scanout, make sure to disable
-        // this scanout for that resource
-        if let Some(resource_id) = scanout.as_ref().map(|scanout| scanout.resource_id) {
-            let resource = self
-                .resources
-                .get_mut(&resource_id)
-                .ok_or(ErrInvalidResourceId)?;
-
-            resource.scanouts.disable(scanout_id);
+        if let Some(old_resource_id) = self.scanouts[scanout_id as usize]
+            .as_ref()
+            .map(|scanout| scanout.resource_id)
+        {
+            if let Some(resource) = self.resources.get_mut(&old_resource_id) {
+                resource.scanouts.disable(scanout_id);
+            }
         }
 
         // Virtio spec: "The driver can use resource_id = 0 to disable a scanout."
         if resource_id == 0 {
             debug!("Disabling scanout {scanout_id:?}");
-            *scanout = None;
+            self.scanouts[scanout_id as usize] = None;
             self.display_backend.disable_scanout(scanout_id)?;
             return Ok(OkNoData);
         }
 
-        // Enable the scanout
-        let resource = self
-            .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
-        if width > resource.width || height > resource.height {
-            return Err(ErrInvalidParameter);
-        }
-        resource.scanouts.enable(scanout_id);
-
-        let Some(format) = resource.format else {
-            warn!("Cannot use resource {resource_id} with unknown format for scanout");
-            return Err(ErrUnspec);
-        };
-
-        let display_info = self
+        let display = self
             .displays
             .get(scanout_id as usize)
             .ok_or(ErrInvalidScanoutId)?;
+        let display_width = display.width;
+        let display_height = display.height;
+        let inferred = self.backing.get(&resource_id).and_then(|iovecs| {
+            let resource = self.resources.get(&resource_id)?;
+            infer_size_from_backing(iovecs, resource.stride, resource.offset)
+        });
 
-        self.display_backend.configure_scanout(
+        let (width, height, format) = {
+            let resource = self
+                .resources
+                .get_mut(&resource_id)
+                .ok_or(ErrInvalidResourceId)?;
+            if resource.width == 0 || resource.height == 0 {
+                if let Some((inferred_w, inferred_h)) = inferred {
+                    if resource.width == 0 {
+                        resource.width = inferred_w;
+                    }
+                    if resource.height == 0 {
+                        resource.height = inferred_h;
+                    }
+                }
+            }
+            if resource.format.is_none() {
+                warn!(
+                    "scanout resource {resource_id} missing format; defaulting to BGRA"
+                );
+                resource.format = Some(ResourceFormat::BGRA);
+            }
+            let Some((width, height)) = resolve_scanout_size(
+                width,
+                height,
+                resource.width,
+                resource.height,
+                display_width,
+                display_height,
+            ) else {
+                warn!(
+                    "scanout {scanout_id} resource {resource_id} has unusable size \
+                     request={width}x{height} resource={}x{} display={display_width}x{display_height}",
+                    resource.width, resource.height
+                );
+                return Err(ErrInvalidParameter);
+            };
+            if resource.width == 0 {
+                resource.width = width;
+            }
+            if resource.height == 0 {
+                resource.height = height;
+            }
+            resource.scanouts.enable(scanout_id);
+            (
+                width,
+                height,
+                resource
+                    .format
+                    .expect("scanout format is defaulted before enable"),
+            )
+        };
+
+        if let Err(e) = self.display_backend.configure_scanout(
             scanout_id,
-            display_info.width,
-            display_info.height,
+            display_width,
+            display_height,
             width,
             height,
             format,
-        )?;
+        ) {
+            if let Some(resource) = self.resources.get_mut(&resource_id) {
+                resource.scanouts.disable(scanout_id);
+            }
+            warn!(
+                "configure_scanout({scanout_id}, {width}x{height}, {format:?}) failed: {e:?}"
+            );
+            return Err(e.into());
+        }
 
-        *scanout = Some(VirtioGpuScanout {
+        self.scanouts[scanout_id as usize] = Some(VirtioGpuScanout {
             resource_id,
             width,
             height,
         });
+        if gpu_debug_enabled() {
+            info!("SET_SCANOUT scanout={scanout_id} resource={resource_id} {width}x{height}");
+        }
         Ok(OkNoData)
     }
 
@@ -808,20 +1112,71 @@ impl VirtioGpu {
             .get(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
-        for scanout_id in resource.scanouts.iter_enabled() {
+        let mut scanout_ids: Vec<u32> = resource.scanouts.iter_enabled().collect();
+        if scanout_ids.is_empty() {
+            for (idx, scanout) in self.scanouts.iter().enumerate() {
+                if scanout
+                    .as_ref()
+                    .is_some_and(|scanout| scanout.resource_id == resource_id)
+                {
+                    scanout_ids.push(idx as u32);
+                }
+            }
+        }
+        if gpu_debug_enabled() {
+            info!(
+                "RESOURCE_FLUSH resource={resource_id} scanouts={scanout_ids:?} \
+                 backing={} {}x{}",
+                self.backing.contains_key(&resource_id),
+                resource.width,
+                resource.height
+            );
+        }
+        if scanout_ids.is_empty() {
+            return Ok(OkNoData);
+        }
+
+        for scanout_id in scanout_ids {
             let scanout = self.scanouts[scanout_id as usize]
                 .as_ref()
                 .ok_or(ErrInvalidScanoutId)?;
             let (width, height) = (scanout.width, scanout.height);
+            let present_rect = if rect.width == 0 || rect.height == 0 {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }
+            } else {
+                rect
+            };
             let (frame_id, buffer) = self.display_backend.alloc_frame(scanout_id)?;
-            if let Err(e) =
-                Self::read_2d_resource(&mut self.rutabaga, resource, width, height, buffer)
-            {
-                log::error!("Failed to read resource {resource_id} for scanout {scanout_id}: {e}");
-                return Err(ErrUnspec);
+            let copied_from_backing = self.backing.get(&resource_id).is_some_and(|iovecs| {
+                copy_linear_iovecs_to_packed(
+                    iovecs,
+                    resource.width,
+                    resource.height,
+                    width,
+                    height,
+                    buffer,
+                    resource.stride,
+                    resource.offset,
+                )
+            });
+            if !copied_from_backing {
+                if let Err(e) =
+                    Self::read_2d_resource(&mut self.rutabaga, resource, width, height, buffer)
+                {
+                    log::error!(
+                        "Failed to read resource {resource_id} for scanout {scanout_id}: {e}"
+                    );
+                    // Still present the (zeroed) buffer so the display backend
+                    // recycles it instead of getting stuck OutOfBuffers.
+                }
             }
             self.display_backend
-                .present_frame(scanout_id, frame_id, Some(&rect))?
+                .present_frame(scanout_id, frame_id, Some(&present_rect))?
         }
 
         #[cfg(windows)]
@@ -877,7 +1232,9 @@ impl VirtioGpu {
         _transfer: Transfer3D,
         _buf: Option<VolatileSlice>,
     ) -> VirtioGpuResult {
-        panic!("virtio_gpu: transfer_read unimplemented");
+        // Guest TRANSFER_FROM_HOST_3D is not required for pixman/dumb scanout.
+        // Returning success keeps the GPU worker alive if a compositor issues it.
+        Ok(OkNoData)
     }
 
     /// Attaches backing memory to the given resource, represented by a `Vec` of `(address, size)`
@@ -890,13 +1247,22 @@ impl VirtioGpu {
         vecs: Vec<(GuestAddress, usize)>,
     ) -> VirtioGpuResult {
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
-        self.rutabaga.attach_backing(resource_id, rutabaga_iovecs)?;
+        self.backing.insert(resource_id, rutabaga_iovecs.clone());
+        if let Err(e) = self.rutabaga.attach_backing(resource_id, rutabaga_iovecs) {
+            warn!(
+                "rutabaga attach_backing({resource_id}) failed: {e:?}; \
+                 using guest iovecs for scanout blit"
+            );
+        }
         Ok(OkNoData)
     }
 
     /// Detaches any previously attached iovecs from the resource.
     pub fn detach_backing(&mut self, resource_id: u32) -> VirtioGpuResult {
-        self.rutabaga.detach_backing(resource_id)?;
+        self.backing.remove(&resource_id);
+        if let Err(e) = self.rutabaga.detach_backing(resource_id) {
+            debug!("rutabaga detach_backing({resource_id}) failed: {e:?}");
+        }
         Ok(OkNoData)
     }
 
@@ -1016,23 +1382,36 @@ impl VirtioGpu {
         let mut rutabaga_iovecs = None;
 
         if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
-            panic!("GUEST_HANDLE unimplemented");
+            warn!("GUEST_HANDLE blob create is unimplemented");
+            return Err(ErrUnspec);
         } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
             rutabaga_iovecs =
                 Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);
         }
 
-        self.rutabaga.resource_create_blob(
+        if let Some(iovecs) = &rutabaga_iovecs {
+            self.backing.insert(resource_id, iovecs.clone());
+        }
+
+        if let Err(e) = self.rutabaga.resource_create_blob(
             ctx_id,
             resource_id,
             resource_create_blob,
             rutabaga_iovecs,
             None,
-        )?;
+        ) {
+            if self.backing.contains_key(&resource_id) {
+                warn!(
+                    "rutabaga resource_create_blob({resource_id}) failed: {e:?}; \
+                     keeping guest-backed scanout blob"
+                );
+            } else {
+                return Err(ErrUnspec);
+            }
+        }
 
         let resource = VirtioGpuResource::new(resource_id, 0, 0, None, resource_create_blob.size);
 
-        // Rely on rutabaga to check for duplicate resource ids.
         self.resources.insert(resource_id, resource);
         Ok(self.result_from_query(resource_id))
     }
@@ -1340,5 +1719,88 @@ mod test {
             .filter(|&i| i % 2 != 0)
             .for_each(|scanout| scanouts.disable(scanout));
         assert!(!scanouts.has_any_enabled());
+
+        scanouts.disable(3);
+        scanouts.disable(3);
+        assert!(!scanouts.has_any_enabled());
+    }
+
+    #[test]
+    fn scanout_format_accepts_virtio_and_drm_fourcc() {
+        use super::{scanout_format, ResourceFormat, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888};
+
+        assert_eq!(scanout_format(1), Some(ResourceFormat::BGRA));
+        assert_eq!(scanout_format(2), Some(ResourceFormat::BGRX));
+        assert_eq!(scanout_format(DRM_FORMAT_XRGB8888), Some(ResourceFormat::XRGB));
+        assert_eq!(scanout_format(DRM_FORMAT_ARGB8888), Some(ResourceFormat::ARGB));
+        assert_eq!(scanout_format(0xdead_beef), None);
+    }
+
+    #[test]
+    fn resolve_scanout_size_clamps_to_display() {
+        use super::resolve_scanout_size;
+
+        assert_eq!(
+            resolve_scanout_size(1920, 1200, 1920, 1200, 1440, 900),
+            Some((1440, 900))
+        );
+        assert_eq!(
+            resolve_scanout_size(0, 0, 1440, 900, 1440, 900),
+            Some((1440, 900))
+        );
+        assert_eq!(resolve_scanout_size(800, 600, 0, 0, 1440, 900), Some((800, 600)));
+        assert_eq!(resolve_scanout_size(0, 0, 0, 0, 1440, 900), None);
+    }
+
+    #[test]
+    fn copy_linear_iovecs_to_packed_blits_guest_rows() {
+        use super::{copy_linear_iovecs_to_packed, RutabagaIovec};
+
+        let width = 2u32;
+        let height = 2u32;
+        let mut src: Vec<u8> = vec![
+            10, 20, 30, 40, 11, 21, 31, 41, 12, 22, 32, 42, 13, 23, 33, 43,
+        ];
+        let iov = RutabagaIovec {
+            base: src.as_mut_ptr() as *mut libc::c_void,
+            len: src.len(),
+        };
+        let mut dest = vec![0u8; 16];
+        assert!(copy_linear_iovecs_to_packed(
+            &[iov],
+            width,
+            height,
+            width,
+            height,
+            &mut dest,
+            0,
+            0,
+        ));
+        assert_eq!(dest, src);
+    }
+
+    #[test]
+    fn copy_linear_iovecs_to_packed_handles_stride_padding() {
+        use super::{copy_linear_iovecs_to_packed, RutabagaIovec};
+
+        let width = 1u32;
+        let height = 2u32;
+        let mut src: Vec<u8> = vec![1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
+        let iov = RutabagaIovec {
+            base: src.as_mut_ptr() as *mut libc::c_void,
+            len: src.len(),
+        };
+        let mut dest = vec![0u8; 8];
+        assert!(copy_linear_iovecs_to_packed(
+            &[iov],
+            width,
+            height,
+            width,
+            height,
+            &mut dest,
+            0,
+            0,
+        ));
+        assert_eq!(dest, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

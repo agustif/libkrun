@@ -37,6 +37,8 @@ use krun_display::Rect;
 pub struct Worker {
     control_evt: EventFd,
     control_queue: Arc<Mutex<VirtQueue>>,
+    cursor_evt: EventFd,
+    cursor_queue: Arc<Mutex<VirtQueue>>,
     mem: GuestMemoryMmap,
     interrupt: InterruptTransport,
     shm_region: VirtioShmRegion,
@@ -69,6 +71,7 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         control_q: DeviceQueue,
+        cursor_q: DeviceQueue,
         mem: GuestMemoryMmap,
         interrupt: InterruptTransport,
         shm_region: VirtioShmRegion,
@@ -78,17 +81,25 @@ impl Worker {
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
     ) -> Self {
+        fn eventfd_blocking(evt: &EventFd) {
+            // SAFETY: evt is valid for the duration of the fcntl calls.
+            let fd = unsafe { BorrowedFd::borrow_raw(evt.as_raw_fd()) };
+            let flags =
+                OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
+            fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
+        }
+
         // Clone the eventfd so we have our own file description, then set it to blocking mode.
         let control_evt = control_q.event.try_clone().unwrap();
-        // SAFETY: control_evt is valid for the duration of the fcntl calls.
-        let fd = unsafe { BorrowedFd::borrow_raw(control_evt.as_raw_fd()) };
-        let flags =
-            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
-        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
+        eventfd_blocking(&control_evt);
+        let cursor_evt = cursor_q.event.try_clone().unwrap();
+        eventfd_blocking(&cursor_evt);
 
         Self {
             control_evt,
             control_queue: Arc::new(Mutex::new(control_q.queue)),
+            cursor_evt,
+            cursor_queue: Arc::new(Mutex::new(cursor_q.queue)),
             mem,
             interrupt,
             shm_region,
@@ -112,6 +123,23 @@ impl Worker {
             .name("gpu worker".into())
             .spawn(|| self.work())
             .unwrap();
+    }
+
+    fn drain_cursor_queue(&self) {
+        let mut queue = self.cursor_queue.lock().unwrap();
+        let mut used = false;
+        while let Some(head) = queue.pop(&self.mem) {
+            if let Err(e) = queue.add_used(&self.mem, head.index, 0) {
+                error!("failed to add used cursor descriptor: {e:?}");
+            }
+            used = true;
+        }
+        drop(queue);
+        if used {
+            if let Err(e) = self.interrupt.try_signal_used_queue() {
+                error!("Error signaling cursor queue: {e:?}");
+            }
+        }
     }
 
     fn work(mut self) {
@@ -161,6 +189,7 @@ impl Worker {
 
         const TOKEN_CONTROL: u64 = 0;
         const TOKEN_RUTABAGA: u64 = 1;
+        const TOKEN_CURSOR: u64 = 2;
         // Per-context tokens: TOKEN_CONTEXT_BASE + ctx_id.  ctx_id values start
         // at 1, so TOKEN_CONTEXT_BASE = 16 leaves room for future global tokens.
         const TOKEN_CONTEXT_BASE: u64 = 16;
@@ -176,6 +205,20 @@ impl Worker {
         if ret != 0 {
             panic!(
                 "gpu worker: epoll_ctl ADD control fd failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let cursor_raw = self.cursor_evt.as_raw_fd();
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: TOKEN_CURSOR,
+        };
+        // SAFETY: cursor_raw is valid for the lifetime of self.cursor_evt.
+        let ret = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, cursor_raw, &mut ev) };
+        if ret != 0 {
+            panic!(
+                "gpu worker: epoll_ctl ADD cursor fd failed: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -233,6 +276,12 @@ impl Worker {
                         }
                         process_queue = true;
                     }
+                    TOKEN_CURSOR => {
+                        if let Err(e) = self.cursor_evt.read() {
+                            error!("Failed to read cursor_evt: {e:?}");
+                        }
+                        self.drain_cursor_queue();
+                    }
                     TOKEN_RUTABAGA => {
                         // Global poll fd fired (non-render-server mode): process events.
                         virtio_gpu.event_poll();
@@ -287,19 +336,45 @@ impl Worker {
         }
     }
 
-    /// Non-Linux GPU worker loop: blocks on the virtio control eventfd.
+    /// Non-Linux GPU worker loop: blocks on the virtio control and cursor eventfds.
     /// Used on macOS where virglrenderer render-server polling is not needed.
     #[cfg(not(target_os = "linux"))]
     fn work_loop_blocking(&mut self, virtio_gpu: &mut VirtioGpu) {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+
         loop {
-            if let Err(e) = self.control_evt.read() {
-                error!("Failed to read control_evt: {e:?}");
+            // SAFETY: eventfds remain valid for the worker lifetime.
+            let control_fd = unsafe { BorrowedFd::borrow_raw(self.control_evt.as_raw_fd()) };
+            let cursor_fd = unsafe { BorrowedFd::borrow_raw(self.cursor_evt.as_raw_fd()) };
+            let mut fds = [
+                PollFd::new(control_fd, PollFlags::POLLIN),
+                PollFd::new(cursor_fd, PollFlags::POLLIN),
+            ];
+            if let Err(e) = poll(&mut fds, PollTimeout::NONE) {
+                error!("gpu worker poll failed: {e:?}");
                 continue;
             }
-            if self.process_queue(virtio_gpu, &self.control_queue.clone()) {
-                if let Err(e) = self.interrupt.try_signal_used_queue() {
-                    error!("Error signaling queue: {e:?}");
+            let control_ready = fds[0]
+                .revents()
+                .is_some_and(|revents| revents.contains(PollFlags::POLLIN));
+            let cursor_ready = fds[1]
+                .revents()
+                .is_some_and(|revents| revents.contains(PollFlags::POLLIN));
+            if control_ready {
+                if let Err(e) = self.control_evt.read() {
+                    error!("Failed to read control_evt: {e:?}");
                 }
+                if self.process_queue(virtio_gpu, &self.control_queue.clone()) {
+                    if let Err(e) = self.interrupt.try_signal_used_queue() {
+                        error!("Error signaling queue: {e:?}");
+                    }
+                }
+            }
+            if cursor_ready {
+                if let Err(e) = self.cursor_evt.read() {
+                    error!("Failed to read cursor_evt: {e:?}");
+                }
+                self.drain_cursor_queue();
             }
         }
     }
@@ -378,12 +453,8 @@ impl Worker {
                 }
             }
             GpuCommand::ResourceDetachBacking(info) => virtio_gpu.detach_backing(info.resource_id),
-            GpuCommand::UpdateCursor(_info) => {
-                panic!("virtio_gpu: GpuCommand:UpdateCursor unimplemented");
-            }
-            GpuCommand::MoveCursor(_info) => {
-                panic!("virtio_gpu: GpuCommand::MoveCursor unimplemented");
-            }
+            GpuCommand::UpdateCursor(_info) => Ok(GpuResponse::OkNoData),
+            GpuCommand::MoveCursor(_info) => Ok(GpuResponse::OkNoData),
             GpuCommand::ResourceAssignUuid(info) => {
                 let resource_id = info.resource_id;
                 virtio_gpu.resource_assign_uuid(resource_id)
@@ -551,9 +622,17 @@ impl Worker {
                     mem,
                 )
             }
-            GpuCommand::SetScanoutBlob(_info) => {
-                panic!("virtio_gpu: GpuCommand::SetScanoutBlob unimplemented");
-            }
+            GpuCommand::SetScanoutBlob(info) => virtio_gpu.set_scanout_blob(
+                info.scanout_id,
+                info.resource_id,
+                info.r.width,
+                info.r.height,
+                info.width,
+                info.height,
+                info.format,
+                info.strides,
+                info.offsets,
+            ),
             GpuCommand::ResourceMapBlob(info) => {
                 let resource_id = info.resource_id;
                 let offset = info.offset;
@@ -602,7 +681,16 @@ impl Worker {
                 let mut gpu_response = match resp {
                     Ok(gpu_response) => gpu_response,
                     Err(gpu_response) => {
-                        debug!("{gpu_cmd:?} -> {gpu_response:?}");
+                        match gpu_cmd {
+                            Some(GpuCommand::SetScanout(_))
+                            | Some(GpuCommand::SetScanoutBlob(_))
+                            | Some(GpuCommand::ResourceFlush(_))
+                            | Some(GpuCommand::ResourceCreate2d(_))
+                            | Some(GpuCommand::ResourceCreateBlob(_)) => {
+                                warn!("{gpu_cmd:?} -> {gpu_response:?}");
+                            }
+                            _ => debug!("{gpu_cmd:?} -> {gpu_response:?}"),
+                        }
                         gpu_response
                     }
                 };

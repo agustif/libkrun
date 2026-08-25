@@ -85,7 +85,7 @@ impl EdidInfo {
         populate_header(edid);
         populate_edid_version(edid);
         populate_size(edid, &self);
-        populate_standard_timings(edid);
+        populate_standard_timings(edid, &self);
 
         // 4 available descriptor blocks
         let block0 = &mut edid[54..72];
@@ -244,43 +244,35 @@ fn populate_header(edid: &mut [u8]) {
 
 // The standard timings are 8 timing modes with a lower priority (and different data format)
 // than the 4 detailed timing modes.
-fn populate_standard_timings(edid: &mut [u8]) {
+fn populate_standard_timings(edid: &mut [u8], info: &EdidInfo) {
     const fn aspect_ratio(width: u32, height: u32) -> (u32, u32) {
         let divisor = gcd(width, height);
         (width / divisor, height / divisor)
     }
 
-    const fn aspect_ratio_bits(width: u32, height: u32) -> u8 {
+    const fn aspect_ratio_bits(width: u32, height: u32) -> Option<u8> {
         match aspect_ratio(width, height) {
-            (8, 5) => 0x0,
-            (4, 3) => 0x1,
-            (5, 4) => 0x2,
-            (16, 9) => 0x3,
-            _ => panic!("Not a standard aspect ratio"),
+            (8, 5) => Some(0x0),
+            (4, 3) => Some(0x1),
+            (5, 4) => Some(0x2),
+            (16, 9) => Some(0x3),
+            _ => None,
         }
     }
 
-    const fn resolution(width: u32, height: u32) -> (u32, u32, u8) {
-        (width, height, aspect_ratio_bits(width, height))
+    // Unused standard timing is 01h 01h. Advertising extra modes larger than
+    // the host framebuffer (e.g. 1920x1200) makes Weston/KMS pick a mode
+    // SET_SCANOUT cannot configure.
+    for index in 0..8 {
+        edid[0x26 + (index * 2)] = 0x01;
+        edid[0x27 + (index * 2)] = 0x01;
     }
 
-    const RESOLUTIONS: [(u32, u32, u8); 8] = [
-        resolution(1440, 900),
-        resolution(1600, 900),
-        resolution(800, 600),
-        resolution(1680, 1050),
-        resolution(1856, 1392),
-        resolution(1280, 1024),
-        resolution(1400, 1050),
-        resolution(1920, 1200),
-    ];
-
-    // Index 0 is horizontal pixels / 8 - 31
-    // Index 1 is a combination of the refresh_rate - 60 (so we are setting to 0, for now) and two
-    // bits for the aspect ratio.
-    for (index, (width, _height, aspect_ratio_bits)) in RESOLUTIONS.into_iter().enumerate() {
-        edid[0x26 + (index * 2)] = (width / 8 - 31) as u8;
-        edid[0x27 + (index * 2)] = aspect_ratio_bits;
+    if info.width >= 248 && info.width % 8 == 0 {
+        if let Some(aspect_ratio_bits) = aspect_ratio_bits(info.width, info.height) {
+            edid[0x26] = (info.width / 8 - 31) as u8;
+            edid[0x27] = aspect_ratio_bits;
+        }
     }
 }
 
@@ -312,5 +304,22 @@ const fn gcd(x: u32, y: u32) -> u32 {
     match y {
         0 => x,
         _ => gcd(y, x % y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EdidInfo, EdidParams};
+
+    #[test]
+    fn edid_does_not_advertise_modes_larger_than_panel() {
+        let info = EdidInfo::new(1440, 900, &EdidParams::default());
+        let bytes = info.bytes();
+        assert_eq!(bytes[0x26], (1440 / 8 - 31) as u8);
+        assert_eq!(bytes[0x27], 0x0);
+        for index in 1..8 {
+            assert_eq!(bytes[0x26 + index * 2], 0x01);
+            assert_eq!(bytes[0x27 + index * 2], 0x01);
+        }
     }
 }
