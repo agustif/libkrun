@@ -195,9 +195,9 @@ impl Vm {
 
         if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len) {
             error!("Error adding memory map: {e:?}");
-            reply_sender.send(false).unwrap();
+            let _ = reply_sender.send(false);
         } else {
-            reply_sender.send(true).unwrap();
+            let _ = reply_sender.send(true);
         }
     }
 
@@ -205,9 +205,9 @@ impl Vm {
         debug!("remove_mapping: guest_addr={guest_addr:x}, len={len}");
         if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
             error!("Error removing memory map: {e:?}");
-            reply_sender.send(false).unwrap();
+            let _ = reply_sender.send(false);
         } else {
-            reply_sender.send(true).unwrap();
+            let _ = reply_sender.send(true);
         }
     }
 }

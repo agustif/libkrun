@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::io::Read;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
@@ -65,6 +67,11 @@ pub struct Worker {
     /// virglrenderer context (and its fd) is destroyed.
     #[cfg(target_os = "linux")]
     epoll_fd: i32,
+    /// Active virtio-gpu contexts. macOS has no epoll of virglrenderer
+    /// poll fds, so the worker blind-polls these every tick or fences
+    /// never complete and vkQueueWaitIdle hangs forever.
+    #[cfg(target_os = "macos")]
+    gpu_contexts: HashSet<u32>,
 }
 
 impl Worker {
@@ -115,6 +122,8 @@ impl Worker {
             pending_ctx_registrations: Vec::new(),
             #[cfg(target_os = "linux")]
             epoll_fd: -1,
+            #[cfg(target_os = "macos")]
+            gpu_contexts: HashSet::new(),
         }
     }
 
@@ -336,12 +345,15 @@ impl Worker {
         }
     }
 
-    /// Non-Linux GPU worker loop: blocks on the virtio control and cursor eventfds.
-    /// Used on macOS where virglrenderer render-server polling is not needed.
+    /// Non-Linux GPU worker loop: waits on virtio eventfds with a short
+    /// timeout so virglrenderer fence callbacks can run. Without that poll,
+    /// Venus `vkQueueWaitIdle` sleeps forever (Warzone black screen).
     #[cfg(not(target_os = "linux"))]
     fn work_loop_blocking(&mut self, virtio_gpu: &mut VirtioGpu) {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::time::Duration;
 
+        info!("macos gpu worker: 1ms virgl fence-poll loop");
         loop {
             // SAFETY: eventfds remain valid for the worker lifetime.
             let control_fd = unsafe { BorrowedFd::borrow_raw(self.control_evt.as_raw_fd()) };
@@ -350,7 +362,10 @@ impl Worker {
                 PollFd::new(control_fd, PollFlags::POLLIN),
                 PollFd::new(cursor_fd, PollFlags::POLLIN),
             ];
-            if let Err(e) = poll(&mut fds, PollTimeout::NONE) {
+            let timeout = PollTimeout::try_from(1u8).unwrap_or_else(|_| {
+                PollTimeout::try_from(Duration::from_millis(1)).unwrap_or(PollTimeout::MAX)
+            });
+            if let Err(e) = poll(&mut fds, timeout) {
                 error!("gpu worker poll failed: {e:?}");
                 continue;
             }
@@ -375,6 +390,13 @@ impl Worker {
                     error!("Failed to read cursor_evt: {e:?}");
                 }
                 self.drain_cursor_queue();
+            }
+            virtio_gpu.event_poll();
+            virtio_gpu.context_event_poll(0);
+            virtio_gpu.context_event_poll(1);
+            virtio_gpu.context_event_poll(2);
+            for ctx_id in &self.gpu_contexts {
+                virtio_gpu.context_event_poll(*ctx_id);
             }
         }
     }
@@ -477,9 +499,15 @@ impl Worker {
                     self.context_poll_fds.insert(hdr.ctx_id, poll_fd);
                     self.pending_ctx_registrations.push(hdr.ctx_id);
                 }
+                #[cfg(target_os = "macos")]
+                if result.is_ok() {
+                    self.gpu_contexts.insert(hdr.ctx_id);
+                }
                 result
             }
             GpuCommand::CtxDestroy(_info) => {
+                #[cfg(target_os = "macos")]
+                self.gpu_contexts.remove(&hdr.ctx_id);
                 // Deregister from epoll BEFORE destroying the context.
                 // virglrenderer owns the poll fd and closes it on context destroy.
                 // Calling epoll_ctl(DEL) after destroy would use a stale or reused fd.
@@ -560,6 +588,11 @@ impl Worker {
                 virtio_gpu.transfer_read(ctx_id, resource_id, transfer, None)
             }
             GpuCommand::CmdSubmit3d(info) => {
+                #[cfg(target_os = "macos")]
+                super::virtio_gpu::record_gpu_cmd(&format!(
+                    "SUBMIT_3D ctx={} size={} fences={}",
+                    hdr.ctx_id, info.size, info.num_in_fences
+                ));
                 if reader.available_bytes() != 0 {
                     let num_in_fences = info.num_in_fences as usize;
                     let cmd_size = info.size as usize;
@@ -576,6 +609,14 @@ impl Worker {
                     }
 
                     if reader.read_exact(&mut cmd_buf[..]).is_ok() {
+                        if cmd_size <= 64 {
+                            info!(
+                                "SUBMIT_3D ctx={} {} bytes {:02x?}",
+                                hdr.ctx_id,
+                                cmd_size,
+                                &cmd_buf[..cmd_size]
+                            );
+                        }
                         virtio_gpu.submit_command(hdr.ctx_id, &mut cmd_buf[..], &fence_ids)
                     } else {
                         Err(GpuResponse::ErrInvalidParameter)
@@ -589,6 +630,15 @@ impl Worker {
             GpuCommand::ResourceCreateBlob(info) => {
                 let resource_id = info.resource_id;
                 let ctx_id = hdr.ctx_id;
+                #[cfg(target_os = "macos")]
+                super::virtio_gpu::record_gpu_cmd(&format!(
+                    "CREATE_BLOB id={resource_id} ctx={ctx_id} size={} flags={:#x} mem={}",
+                    info.size, info.blob_flags, info.blob_mem
+                ));
+                info!(
+                    "RESOURCE_CREATE_BLOB id={resource_id} ctx={ctx_id} size={} flags={:#x}",
+                    info.size, info.blob_flags
+                );
 
                 let resource_create_blob = ResourceCreateBlob {
                     blob_mem: info.blob_mem,
@@ -636,10 +686,23 @@ impl Worker {
             GpuCommand::ResourceMapBlob(info) => {
                 let resource_id = info.resource_id;
                 let offset = info.offset;
-                virtio_gpu.resource_map_blob(resource_id, &self.shm_region, offset)
+                #[cfg(target_os = "macos")]
+                super::virtio_gpu::record_gpu_cmd(&format!(
+                    "MAP_BLOB id={resource_id} offset={offset:#x}"
+                ));
+                info!("RESOURCE_MAP_BLOB resource={resource_id} offset={offset:#x}");
+                let result =
+                    virtio_gpu.resource_map_blob(resource_id, &self.shm_region, offset);
+                match &result {
+                    Ok(_) => info!("RESOURCE_MAP_BLOB resource={resource_id} ok"),
+                    Err(e) => error!("RESOURCE_MAP_BLOB resource={resource_id} err={e:?}"),
+                }
+                result
             }
             GpuCommand::ResourceUnmapBlob(info) => {
                 let resource_id = info.resource_id;
+                #[cfg(target_os = "macos")]
+                super::virtio_gpu::record_gpu_cmd(&format!("UNMAP_BLOB id={resource_id}"));
                 virtio_gpu.resource_unmap_blob(resource_id, &self.shm_region)
             }
         }
@@ -723,6 +786,15 @@ impl Worker {
                                     fence_resp
                                 }
                             };
+                            #[cfg(target_os = "macos")]
+                            {
+                                // In-process Venus retires fences from virgl_renderer_poll
+                                // on the submit thread. Without this, write_fence never
+                                // runs and vn_QueueWaitIdle sleeps forever.
+                                for _ in 0..32 {
+                                    virtio_gpu.drain_virgl(ctx_id);
+                                }
+                            }
                         }
                     }
 

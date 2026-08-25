@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::env;
 use std::io::IoSliceMut;
 use std::slice;
@@ -19,8 +21,7 @@ use krun_display::{
     DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendInstance, Rect, ResourceFormat,
 };
 use libc::c_void;
-#[cfg(target_os = "macos")]
-use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_APPLE;
+
 #[cfg(all(feature = "virgl_resource_map2", target_os = "linux"))]
 use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_DMABUF;
 #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
@@ -104,16 +105,13 @@ fn copy_linear_iovecs_to_packed(
         return false;
     }
     let min_stride = resource_w.saturating_mul(bpp);
-    let inferred = if resource_h > 0 && total / resource_h >= min_stride {
-        total / resource_h
-    } else {
-        min_stride
-    };
-    let src_stride = if src_stride == 0 {
-        inferred
-    } else {
-        src_stride as usize
-    };
+    // virtio-gpu 2D dumb buffers are packed at width*bpp. Guest kernels page-align
+    // the backing allocation, so total/height is typically packed_stride+1 and
+    // treating that as a row pitch shears the scanout (~0.25px/row on 4K pages).
+    // SET_SCANOUT_BLOB may also pass that padded pitch, or a too-small pitch that
+    // shears the other way. Honor a real padded stride only when the extra bytes
+    // cannot be explained by a single page of tail padding.
+    let src_stride = effective_scanout_stride(src_stride, min_stride, height, total);
     let src_offset = src_offset as usize;
 
     let mut src = Vec::with_capacity(total);
@@ -160,6 +158,161 @@ const DRM_FORMAT_BGRX8888: u32 = 0x3432_5842; // 'BX24'
 
 fn gpu_debug_enabled() -> bool {
     env::var_os("SMOLVM_GPU_DEBUG").is_some()
+}
+
+/// Last virtio-gpu command observed on this VMM. Written from the GPU worker
+/// and dumped by the abort handler so a virglrenderer/HVF abort still leaves
+/// evidence in gpu-debug.log and /tmp/smolvm-gpu-abort.txt.
+#[cfg(target_os = "macos")]
+static LAST_GPU_CMD: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn record_gpu_cmd(cmd: &str) {
+    if let Ok(mut slot) = LAST_GPU_CMD.lock() {
+        *slot = Some(cmd.to_string());
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn gpu_abort_handler(sig: i32) {
+    let last = LAST_GPU_CMD
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let msg = format!("gpu abort signal={sig} last_cmd={last}\n");
+    let _ = std::fs::write("/tmp/smolvm-gpu-abort.txt", &msg);
+    unsafe {
+        libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+    }
+    unsafe { libc::_exit(128 + sig) };
+}
+
+#[cfg(target_os = "macos")]
+fn install_gpu_abort_logger() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        libc::signal(
+            libc::SIGABRT,
+            gpu_abort_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGSEGV,
+            gpu_abort_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGBUS,
+            gpu_abort_handler as *const () as libc::sighandler_t,
+        );
+    });
+}
+
+/// Ask HVF to expose host `map_ptr` at `guest_addr`. Never panics: a closed
+/// worker channel or HVF failure is `ErrUnspec` so the guest can recover.
+#[cfg(target_os = "macos")]
+fn hvf_map_blob(
+    map_sender: &Sender<WorkerMessage>,
+    map_ptr: u64,
+    guest_addr: u64,
+    size: u64,
+) -> std::result::Result<(), GpuResponse> {
+    if map_ptr == 0 || size == 0 {
+        error!("hvf_map_blob: invalid map_ptr={map_ptr:#x} size={size}");
+        return Err(ErrUnspec);
+    }
+    let (reply_sender, reply_receiver) = unbounded();
+    if map_sender
+        .send(WorkerMessage::GpuAddMapping(
+            reply_sender,
+            map_ptr,
+            guest_addr,
+            size,
+        ))
+        .is_err()
+    {
+        error!("hvf_map_blob: map_sender closed ptr={map_ptr:#x} guest={guest_addr:#x}");
+        return Err(ErrUnspec);
+    }
+    match reply_receiver.recv() {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            error!(
+                "hvf_map_blob: HVF rejected ptr={map_ptr:#x} guest={guest_addr:#x} size={size}"
+            );
+            Err(ErrUnspec)
+        }
+        Err(_) => {
+            error!("hvf_map_blob: HVF reply dropped ptr={map_ptr:#x} guest={guest_addr:#x}");
+            Err(ErrUnspec)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hvf_unmap_blob(
+    map_sender: &Sender<WorkerMessage>,
+    guest_addr: u64,
+    size: u64,
+) -> std::result::Result<(), GpuResponse> {
+    let (reply_sender, reply_receiver) = unbounded();
+    if map_sender
+        .send(WorkerMessage::GpuRemoveMapping(
+            reply_sender,
+            guest_addr,
+            size,
+        ))
+        .is_err()
+    {
+        error!("hvf_unmap_blob: map_sender closed guest={guest_addr:#x}");
+        return Err(ErrUnspec);
+    }
+    match reply_receiver.recv() {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            error!("hvf_unmap_blob: HVF rejected guest={guest_addr:#x} size={size}");
+            Err(ErrUnspec)
+        }
+        Err(_) => {
+            error!("hvf_unmap_blob: HVF reply dropped guest={guest_addr:#x}");
+            Err(ErrUnspec)
+        }
+    }
+}
+
+/// Mesa Venus (https://docs.mesa3d.org/drivers/venus.html): HOST_VISIBLE
+/// memory is KVM_SET_USER_MEMORY_REGION of the host mapping. Guest CPU and
+/// GPU share those pages. Punching holes in the 4 GiB shm BAR SIGSEGVs HVF;
+/// unmap the whole BAR once, then map each blob as its own region (krunkit
+/// #114: 16 KiB). Metal vkMapMemory pointers are tried first; if HVF rejects
+/// them, map the original shm pages and memcpy both ways around QueueSubmit.
+#[cfg(target_os = "macos")]
+fn copy_blob_bytes(src: u64, dest: u64, size: u64) {
+    if size == 0 || src == 0 || dest == 0 || src == dest {
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, size as usize);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn blob_shadow_sample(ptr: u64, size: u64) -> (u64, u32) {
+    if ptr == 0 || size == 0 {
+        return (u64::MAX, 0);
+    }
+    let n = (size as usize).min(4096);
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let mut first = u64::MAX;
+    let mut nonzero = 0u32;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != 0 {
+            nonzero += 1;
+            if first == u64::MAX {
+                first = i as u64;
+            }
+        }
+    }
+    (first, nonzero)
 }
 
 fn scanout_format(format: u32) -> Option<ResourceFormat> {
@@ -209,6 +362,40 @@ fn resolve_scanout_size(
         None
     } else {
         Some((width, height))
+    }
+}
+
+fn effective_scanout_stride(
+    explicit_stride: u32,
+    packed_stride: usize,
+    height: usize,
+    backing_len: usize,
+) -> usize {
+    if packed_stride == 0 {
+        return packed_stride;
+    }
+    let explicit = explicit_stride as usize;
+    if explicit == packed_stride {
+        return packed_stride;
+    }
+    let page = 4096usize;
+    let packed_size = packed_stride.saturating_mul(height);
+    let page_padded = packed_size.div_ceil(page).saturating_mul(page);
+    let looks_like_page_tail = height > 0
+        && backing_len >= packed_size
+        && backing_len <= page_padded.saturating_add(page)
+        && {
+            let inferred = backing_len / height;
+            explicit == 0
+                || explicit == inferred
+                || explicit == page_padded / height
+                || (explicit > packed_stride && (explicit - packed_stride).saturating_mul(height) <= page)
+                || (explicit < packed_stride && (packed_stride - explicit).saturating_mul(height) <= page)
+        };
+    if explicit == 0 || looks_like_page_tail {
+        packed_stride
+    } else {
+        explicit
     }
 }
 
@@ -332,6 +519,19 @@ pub struct VirtioGpu {
     /// Guest backing attached to 2D resources, used to blit scanout when virgl
     /// `transfer_read` cannot export dumb buffers.
     backing: BTreeMap<u32, Vec<RutabagaIovec>>,
+    /// True after the 4 GiB virtio-gpu shm BAR has been HVF-unmapped as a
+    /// whole so blob maps can be added as standalone regions. Punching holes
+    /// in the original BAR SIGSEGVs the VMM on macOS.
+    #[cfg(target_os = "macos")]
+    shm_bar_split: bool,
+    /// gpu_ptr, shm_dest, size — coherent memcpy fallback when HVF cannot
+    /// map the MoltenVK pointer. Copied shm→GPU before submit and GPU→shm
+    /// after QueueWaitIdle.
+    #[cfg(target_os = "macos")]
+    blob_shadows: BTreeMap<u32, (u64, u64, u64)>,
+    /// Resource ids whose guest GPA is an HVF mapping of map_ptr or shm pages.
+    #[cfg(target_os = "macos")]
+    blob_hvf: HashSet<u32>,
 }
 
 impl VirtioGpu {
@@ -342,9 +542,9 @@ impl VirtioGpu {
         interrupt: InterruptTransport,
     ) -> RutabagaFenceHandler {
         RutabagaFenceHandler::new(move |completed_fence: RutabagaFence| {
-            debug!(
-                "XXX - fence called: id={}, ring_idx={}",
-                completed_fence.fence_id, completed_fence.ring_idx
+            info!(
+                "virgl fence complete id={} ctx={} ring={}",
+                completed_fence.fence_id, completed_fence.ctx_id, completed_fence.ring_idx
             );
 
             let mut queue = queue_ctl.lock().unwrap();
@@ -658,8 +858,30 @@ impl VirtioGpu {
             Vec::new()
         };
 
-        if let Ok(rutabaga) = builder.clone().build(fence.clone(), render_server_fd) {
-            return Some(rutabaga);
+        match builder.clone().build(fence.clone(), render_server_fd) {
+            Ok(rutabaga) => return Some(rutabaga),
+            Err(e) => error!(
+                "rutabaga build failed virgl_flags={virgl_flags:#x}: {e:?}"
+            ),
+        }
+
+        // Keep Venus if the extra bits were the problem (e.g. unsupported
+        // ASYNC_FENCE_CB). A 2D-only fallback makes the guest ICD report
+        // zero GPUs and games fail pickPhysicalDevice.
+        let venus_only = (1 << 6) | (1 << 7); // VENUS | NO_VIRGL
+        if virgl_flags & venus_only == venus_only && virgl_flags != venus_only {
+            warn!(
+                "retrying rutabaga with Venus+NO_VIRGL only (was {virgl_flags:#x})"
+            );
+            let slim = RutabagaBuilder::new(
+                rutabaga_gfx::RutabagaComponentType::VirglRenderer,
+                venus_only,
+                0,
+            );
+            match slim.build(fence.clone(), None) {
+                Ok(rutabaga) => return Some(rutabaga),
+                Err(e) => error!("Venus-only rutabaga retry failed: {e:?}"),
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -720,6 +942,9 @@ impl VirtioGpu {
     ) -> Self {
         let fence_state = Arc::new(Mutex::new(Default::default()));
 
+        #[cfg(target_os = "macos")]
+        install_gpu_abort_logger();
+
         let rutabaga = match Self::create_rutabaga(
             mem.clone(),
             queue_ctl.clone(),
@@ -730,7 +955,10 @@ impl VirtioGpu {
         ) {
             Some(rutabaga) => rutabaga,
             None => {
-                warn!("Failed to create virtio_gpu backend with the requested parameters. Falling back to safe defaults.");
+                error!(
+                    "Failed to create virtio_gpu backend virgl_flags={virgl_flags:#x}; \
+                     2D-only fallback will leave the guest with no Venus ICD"
+                );
                 Self::create_fallback_rutabaga(
                     mem.clone(),
                     queue_ctl.clone(),
@@ -755,6 +983,12 @@ impl VirtioGpu {
             backing: Default::default(),
             #[cfg(target_os = "macos")]
             map_sender,
+            #[cfg(target_os = "macos")]
+            shm_bar_split: false,
+            #[cfg(target_os = "macos")]
+            blob_shadows: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            blob_hvf: HashSet::new(),
         }
     }
 
@@ -1335,12 +1569,49 @@ impl VirtioGpu {
         commands: &mut [u8],
         fence_ids: &[u64],
     ) -> VirtioGpuResult {
+        #[cfg(target_os = "macos")]
+        self.copy_shadows_to_gpu();
         self.rutabaga.submit_command(ctx_id, commands, fence_ids)?;
+        #[cfg(target_os = "macos")]
+        self.refresh_present_shadows();
         Ok(OkNoData)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_shadows_to_gpu(&self) {
+        for &(gpu_ptr, dest, size) in self.blob_shadows.values() {
+            copy_blob_bytes(dest, gpu_ptr, size);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn refresh_present_shadows(&self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOGS: AtomicU32 = AtomicU32::new(0);
+        for &(gpu_ptr, dest, size) in self.blob_shadows.values() {
+            copy_blob_bytes(gpu_ptr, dest, size);
+            let n = LOGS.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 32 == 0 {
+                let (src_off, src_nz) = blob_shadow_sample(gpu_ptr, size);
+                let (dst_off, dst_nz) = blob_shadow_sample(dest, size);
+                info!(
+                    "present-shadow n={n} src={gpu_ptr:#x} dest={dest:#x} size={size} src_first_nz={src_off} src_nz={src_nz} dst_first_nz={dst_off} dst_nz={dst_nz}"
+                );
+            }
+        }
     }
 
     /// Creates a fence with the RutabagaFence that can be used to determine when the previous
     /// command completed.
+    /// Drain in-process Venus so write_fence can run on this thread.
+    #[cfg(target_os = "macos")]
+    pub fn drain_virgl(&self, ctx_id: u32) {
+        self.event_poll();
+        self.context_event_poll(0);
+        self.context_event_poll(ctx_id);
+        self.refresh_present_shadows();
+    }
+
     pub fn create_fence(&mut self, rutabaga_fence: RutabagaFence) -> VirtioGpuResult {
         self.rutabaga.create_fence(rutabaga_fence)?;
         Ok(OkNoData)
@@ -1562,48 +1833,89 @@ impl VirtioGpu {
         shm_region: &VirtioShmRegion,
         offset: u64,
     ) -> VirtioGpuResult {
-        let resource = self
+        let resource_size = self
             .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
+            .get(&resource_id)
+            .ok_or(ErrInvalidResourceId)?
+            .size;
 
-        let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
-        let map_ptr = self.rutabaga.map_ptr(resource_id).map_err(|_| ErrUnspec)?;
-
-        if let Ok(export) = self.rutabaga.export_blob(resource_id) {
-            if export.handle_type == RUTABAGA_MEM_HANDLE_TYPE_APPLE {
-                if offset + resource.size > shm_region.size as u64 {
-                    error!("mapping DOES NOT FIT");
-                    return Err(ErrUnspec);
-                }
-
-                let guest_addr = shm_region.guest_addr + offset;
-                debug!(
-                    "mapping: map_ptr={:x}, guest_addr={:x}, size={}",
-                    map_ptr, guest_addr, resource.size
-                );
-
-                let (reply_sender, reply_receiver) = unbounded();
-                self.map_sender
-                    .send(WorkerMessage::GpuAddMapping(
-                        reply_sender,
-                        map_ptr,
-                        guest_addr,
-                        resource.size,
-                    ))
-                    .unwrap();
-                if !reply_receiver.recv().unwrap() {
-                    return Err(ErrUnspec);
-                }
-            } else {
+        // MoltenVK blobs are not dma-bufs. virglrenderer still gives a host
+        // VA via map_ptr. Unmap the whole shm BAR once, then HVF-map each
+        // blob as its own region (Mesa Venus / KVM_SET_USER_MEMORY_REGION).
+        let map_info = match self.rutabaga.map_info(resource_id) {
+            Ok(info) => info,
+            Err(e) => {
+                error!("resource_map_blob({resource_id}): map_info failed: {e:?}");
                 return Err(ErrUnspec);
             }
-        } else {
+        };
+        let map_ptr = match self.rutabaga.map(resource_id) {
+            Ok(mapping) => {
+                info!(
+                    "resource_map_blob({resource_id}): virgl map ptr={:#x} size={}",
+                    mapping.ptr, mapping.size
+                );
+                mapping.ptr
+            }
+            Err(e) => {
+                warn!("resource_map_blob({resource_id}): virgl map failed {e:?}; using cached map_ptr");
+                match self.rutabaga.map_ptr(resource_id) {
+                    Ok(ptr) => ptr,
+                    Err(e2) => {
+                        error!("resource_map_blob({resource_id}): map_ptr failed: {e2:?}");
+                        return Err(ErrUnspec);
+                    }
+                }
+            }
+        };
+
+        if offset.saturating_add(resource_size) > shm_region.size as u64 {
+            error!(
+                "resource_map_blob({resource_id}): offset={offset:#x} size={} does not fit shm {}",
+                resource_size, shm_region.size
+            );
             return Err(ErrUnspec);
         }
 
-        resource.shmem_offset = Some(offset);
-        // Access flags not a part of the virtio-gpu spec.
+        let guest_addr = shm_region.guest_addr + offset;
+        let dest = shm_region.host_addr + offset;
+        info!(
+            "resource_map_blob({resource_id}): map_ptr={map_ptr:#x} guest={guest_addr:#x} host={dest:#x} size={} map_info={map_info:#x}",
+            resource_size
+        );
+        if !self.shm_bar_split {
+            match hvf_unmap_blob(&self.map_sender, shm_region.guest_addr, shm_region.size as u64)
+            {
+                Ok(()) => info!(
+                    "resource_map_blob: unmapped shm BAR guest={:#x} size={} for standalone blobs",
+                    shm_region.guest_addr, shm_region.size
+                ),
+                Err(e) => warn!(
+                    "resource_map_blob: shm BAR unmap failed ({e:?}); continuing with per-blob maps"
+                ),
+            }
+            self.shm_bar_split = true;
+        }
+        if hvf_map_blob(&self.map_sender, map_ptr, guest_addr, resource_size).is_ok() {
+            self.blob_hvf.insert(resource_id);
+            info!(
+                "resource_map_blob({resource_id}): HVF live map_ptr={map_ptr:#x} guest={guest_addr:#x} size={resource_size}"
+            );
+        } else {
+            hvf_map_blob(&self.map_sender, dest, guest_addr, resource_size)?;
+            self.blob_hvf.insert(resource_id);
+            self.blob_shadows
+                .insert(resource_id, (map_ptr, dest, resource_size));
+            copy_blob_bytes(map_ptr, dest, resource_size);
+            info!(
+                "resource_map_blob({resource_id}): HVF shm-pages + shadow dest={dest:#x} src={map_ptr:#x} size={resource_size}"
+            );
+        }
+
+        self.resources
+            .get_mut(&resource_id)
+            .ok_or(ErrInvalidResourceId)?
+            .shmem_offset = Some(offset);
         Ok(OkMapInfo {
             map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
         })
@@ -1649,34 +1961,23 @@ impl VirtioGpu {
         resource_id: u32,
         shm_region: &VirtioShmRegion,
     ) -> VirtioGpuResult {
-        let resource = self
-            .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
-
-        debug!("resource_unmap_blob");
-        let shmem_offset = resource.shmem_offset.ok_or(ErrUnspec)?;
-
+        let (shmem_offset, resource_size) = {
+            let resource = self
+                .resources
+                .get(&resource_id)
+                .ok_or(ErrInvalidResourceId)?;
+            (resource.shmem_offset.ok_or(ErrUnspec)?, resource.size)
+        };
         let guest_addr = shm_region.guest_addr + shmem_offset;
-        debug!(
-            "unmapping: guest_addr={:x}, size={}",
-            guest_addr, resource.size
-        );
-
-        let (reply_sender, reply_receiver) = unbounded();
-        self.map_sender
-            .send(WorkerMessage::GpuRemoveMapping(
-                reply_sender,
-                guest_addr,
-                resource.size,
-            ))
-            .unwrap();
-        if !reply_receiver.recv().unwrap() {
-            return Err(ErrUnspec);
+        info!("resource_unmap_blob({resource_id}): guest={guest_addr:#x} size={resource_size}");
+        if self.blob_hvf.remove(&resource_id) {
+            let _ = hvf_unmap_blob(&self.map_sender, guest_addr, resource_size);
         }
-
-        resource.shmem_offset = None;
-
+        self.blob_shadows.remove(&resource_id);
+        let _ = self.rutabaga.unmap(resource_id);
+        if let Some(resource) = self.resources.get_mut(&resource_id) {
+            resource.shmem_offset = None;
+        }
         Ok(OkNoData)
     }
 }
@@ -1798,9 +2099,64 @@ mod test {
             width,
             height,
             &mut dest,
-            0,
+            8,
             0,
         ));
         assert_eq!(dest, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn copy_linear_iovecs_to_packed_ignores_tail_page_padding() {
+        use super::{copy_linear_iovecs_to_packed, RutabagaIovec};
+
+        let width = 2u32;
+        let height = 2u32;
+        let mut src: Vec<u8> = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99, 99, 99, 99,
+            99,
+        ];
+        let iov = RutabagaIovec {
+            base: src.as_mut_ptr() as *mut libc::c_void,
+            len: src.len(),
+        };
+        let mut dest = vec![0u8; 16];
+        assert!(copy_linear_iovecs_to_packed(
+            &[iov],
+            width,
+            height,
+            width,
+            height,
+            &mut dest,
+            0,
+            0,
+        ));
+        assert_eq!(dest, src[..16]);
+    }
+
+    #[test]
+    fn copy_linear_iovecs_to_packed_ignores_too_small_explicit_stride() {
+        use super::{copy_linear_iovecs_to_packed, RutabagaIovec};
+
+        let width = 2u32;
+        let height = 2u32;
+        let mut src: Vec<u8> = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+        ];
+        let iov = RutabagaIovec {
+            base: src.as_mut_ptr() as *mut libc::c_void,
+            len: src.len(),
+        };
+        let mut dest = vec![0u8; 16];
+        assert!(copy_linear_iovecs_to_packed(
+            &[iov],
+            width,
+            height,
+            width,
+            height,
+            &mut dest,
+            7,
+            0,
+        ));
+        assert_eq!(dest, src[..16]);
     }
 }

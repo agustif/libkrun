@@ -1,0 +1,143 @@
+From: SmolVM
+Subject: venus: advertise KHR_swapchain and use shm WSI without host SYNC_FD
+
+MoltenVK has no VK_KHR_external_semaphore_fd / SYNC_FD. Upstream Mesa
+gates KHR_swapchain on renderer_sync_fd.semaphore_importable, then
+CreateDevice extra_exts that extension and AcquireNextImage imports a
+dummy sync_fd. That path aborts virglrenderer/libkrun on macOS.
+
+This patch:
+- advertises KHR_swapchain even without semaphore_importable
+- forces sw_device (wl_shm / x11 shm present; 3D still runs on Venus)
+- skips extra_exts semaphore_fd when the host cannot import SYNC_FD
+- signals acquire semaphores/fences with an empty QueueSubmit instead
+  of ImportSemaphoreFdKHR(fd=-1)
+
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1170,13 +1170,15 @@
+ #endif /* DETECT_OS_ANDROID */
+ 
+ #ifdef VN_USE_WSI_PLATFORM
+-   if (physical_dev->renderer_sync_fd.semaphore_importable) {
++   /* MoltenVK (and other hosts without SYNC_FD) can still present via
++    * common WSI sw_device (CPU-visible images copied to wl_shm). Rendering
++    * still happens on the host GPU through Venus.
++    */
++   {
+       exts->KHR_incremental_present = true;
+       exts->KHR_swapchain = true;
+       exts->KHR_swapchain_mutable_format = true;
+       exts->EXT_hdr_metadata = true;
+       exts->EXT_swapchain_maintenance1 = true;
+    }
+ 
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -303,9 +303,12 @@
+    }
+ 
+    /* see vn_queue_submission_count_batch_semaphores */
+-   if (!app_exts->KHR_external_semaphore_fd && has_wsi) {
+-      assert(physical_dev->renderer_sync_fd.semaphore_importable);
+-      extra_exts[extra_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
++   if (!app_exts->KHR_external_semaphore_fd && has_wsi &&
++       physical_dev->renderer_sync_fd.semaphore_importable) {
++      extra_exts[extra_count++] =
++         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+    }
+ 
+    /* see vn_cmd_set_external_acquire_unmodified */
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -75,13 +75,12 @@
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+-   /* TODO Drop the workaround for NVIDIA_PROPRIETARY once hw prime buffer
+-    * blit path works there.
+-    */
+    const bool use_sw_device =
+       !physical_dev->base.vk.supported_extensions
+           .EXT_external_memory_dma_buf ||
+-      physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
++      physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
++      !physical_dev->renderer_sync_fd.semaphore_importable;
+ 
+    const VkAllocationCallbacks *alloc =
+       &physical_dev->instance->base.vk.alloc;
+@@ -180,29 +179,55 @@
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+       return vn_error(dev->instance, result);
+ 
+-   /* XXX this relies on renderer side doing implicit fencing */
+-   if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+-      const VkImportSemaphoreFdInfoKHR info = {
+-         .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+-         .semaphore = pAcquireInfo->semaphore,
+-         .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+-         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+-         .fd = -1,
+-      };
+-      result = vn_ImportSemaphoreFdKHR(device, &info);
+-   }
+-
+-   if (result == VK_SUCCESS && pAcquireInfo->fence != VK_NULL_HANDLE) {
+-      const VkImportFenceFdInfoKHR info = {
+-         .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
+-         .fence = pAcquireInfo->fence,
+-         .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
+-         .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+-         .fd = -1,
+-      };
+-      result = vn_ImportFenceFdKHR(device, &info);
+-   }
++   /* Dummy SYNC_FD import (fd=-1) is already-signaled. Hosts without
++    * VK_KHR_external_semaphore_fd cannot do that; signal with an empty
++    * submit instead so WSI apps still make progress.
++    */
++   if (dev->physical_device->renderer_sync_fd.semaphore_importable) {
++      if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
++         const VkImportSemaphoreFdInfoKHR info = {
++            .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
++            .semaphore = pAcquireInfo->semaphore,
++            .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
++            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
++            .fd = -1,
++         };
++         result = vn_ImportSemaphoreFdKHR(device, &info);
++      }
++      if (result == VK_SUCCESS && pAcquireInfo->fence != VK_NULL_HANDLE) {
++         const VkImportFenceFdInfoKHR info = {
++            .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
++            .fence = pAcquireInfo->fence,
++            .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
++            .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++            .fd = -1,
++         };
++         result = vn_ImportFenceFdKHR(device, &info);
++      }
++   } else if (pAcquireInfo->semaphore != VK_NULL_HANDLE ||
++              pAcquireInfo->fence != VK_NULL_HANDLE) {
++      VkQueue queue = VK_NULL_HANDLE;
++      vn_GetDeviceQueue(device, 0, 0, &queue);
++      if (queue != VK_NULL_HANDLE) {
++         const VkSubmitInfo submit = {
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .waitSemaphoreCount = 0,
++            .commandBufferCount = 0,
++            .signalSemaphoreCount =
++               pAcquireInfo->semaphore != VK_NULL_HANDLE ? 1 : 0,
++            .pSignalSemaphores = pAcquireInfo->semaphore != VK_NULL_HANDLE
++                                    ? &pAcquireInfo->semaphore
++                                    : NULL,
++         };
++         result = vn_QueueSubmit(queue, 1, &submit, pAcquireInfo->fence);
++      }
++   }
+ 
+    return vn_result(dev->instance, result);
+ }
